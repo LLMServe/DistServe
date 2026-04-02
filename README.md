@@ -1,3 +1,9 @@
+# DistServe_Edge
+
+DistServe_Edge is a modified version of DistServe for LLM serving on heterogeneous edge devices.
+
+It's now currently customized for edge devices such as Jetson and PC, based on RayCluster.
+
 # DistServe
 
 DistServe improves the performance of large language models (LLMs) serving by disaggregating the prefill and decoding

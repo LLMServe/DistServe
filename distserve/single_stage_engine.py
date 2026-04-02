@@ -42,7 +42,7 @@ SLEEP_WHEN_DECODING_NO_REQUEST = 0.003
 SLEEP_IN_EACH_EVENT_LOOP = 0
 
 # Print engine status every this many seconds
-PRINT_STATUS_INTERVAL = 1
+PRINT_STATUS_INTERVAL = 30
 
 class StepOutput:
     """The output of request in one step of inference.
@@ -422,14 +422,24 @@ class ContextStageLLMEngine(SingleStageLLMEngine):
                 generated_tokens_ids, _ = await self.batches_ret_futures[0]
                     
                 end_time = time.time()
-                generated_tokens = []
-                for gen_token_id in generated_tokens_ids:
-                    try:
-                        token = self.tokenizer.decode(gen_token_id)
-                    except Exception as e:
-                        print(f"(context) Warning: Cannot decode token with id {gen_token_id}. Error: {e}")
-                        token = ""
-                    generated_tokens.append(token)
+                # LLaMA: add a space to the front for token begins with SPIECE_UNDERLINE("▁")
+                if (self.model_config.hf_config.model_type == "llama"):
+                    SPIECE_UNDERLINE = "▁"
+                    if generated_tokens_ids != [] and (max(generated_tokens_ids) > self.model_config.hf_config.vocab_size or min(generated_tokens_ids) < 0):
+                        # print('Warning: generated token id exceeds vocab size', f'generated_tokens_ids: {generated_tokens_ids}')
+                        generated_tokens_ids = [max(0, min(x, self.model_config.hf_config.vocab_size - 1)) for x in generated_tokens_ids]
+                    _tokenlist = self.tokenizer.convert_ids_to_tokens(generated_tokens_ids)
+                    generated_tokens = []
+                    for _token in _tokenlist:
+                        newstr = self.tokenizer.convert_tokens_to_string([_token,])
+                        if (_token.startswith(SPIECE_UNDERLINE)):
+                            newstr = " " + newstr
+                        generated_tokens.append(newstr)
+                else:
+                    generated_tokens = [
+                        self.tokenizer.decode(gen_token_id, skip_special_tokens=True)
+                        for gen_token_id in generated_tokens_ids
+                    ]
 
                 finished_batch = self.batches_in_pipeline[0]
                 finished_batch.finish_one_iteration(
@@ -716,14 +726,24 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                 # generated_tokens_ids = await self.batches_ret_futures[0]
                 generated_tokens_ids, _ = await self.batches_ret_futures[0]
                 end_time = time.time()
-                generated_tokens = []
-                for gen_token_id in generated_tokens_ids:
-                    try:
-                        token = self.tokenizer.decode(gen_token_id)
-                    except Exception as e:
-                        print(f"(decoding) Warning: Cannot decode token with id {gen_token_id}. Error: {e}")
-                        token = ""
-                    generated_tokens.append(token)
+                # LLaMA: add a space to the front for token begins with SPIECE_UNDERLINE("▁")
+                if (self.model_config.hf_config.model_type == "llama"):
+                    SPIECE_UNDERLINE = "▁"
+                    if generated_tokens_ids != [] and (max(generated_tokens_ids) > self.model_config.hf_config.vocab_size or min(generated_tokens_ids) < 0):
+                        # print('Warning: generated token id exceeds vocab size', f'generated_tokens_ids: {generated_tokens_ids}')
+                        generated_tokens_ids = [max(0, min(x, self.model_config.hf_config.vocab_size - 1)) for x in generated_tokens_ids]
+                    _tokenlist = self.tokenizer.convert_ids_to_tokens(generated_tokens_ids)
+                    generated_tokens = []
+                    for _token in _tokenlist:
+                        newstr = self.tokenizer.convert_tokens_to_string([_token,])
+                        if (_token.startswith(SPIECE_UNDERLINE)):
+                            newstr = " " + newstr
+                        generated_tokens.append(newstr)
+                else:
+                    generated_tokens = [
+                        self.tokenizer.decode(gen_token_id, skip_special_tokens=True)
+                        for gen_token_id in generated_tokens_ids
+                    ]
 
                 finished_batch = self.batches_in_pipeline[0]
                 finished_batch.finish_one_iteration(
