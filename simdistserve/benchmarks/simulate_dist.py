@@ -235,14 +235,14 @@ def main(args, outputs=None):
     # then find the attainment (percentage of requests that meet the SLO)
     for scale in args.slo_scales:
         prefill_target = args.prefill_target * scale
-        prefill_attainment = (per_request_latency_df['first_token_latency'] <= prefill_target).sum() / N
+        prefill_attainment = (per_request_latency_df['first_token_latency'] <= prefill_target).sum() / len(requests)
         prefill_attainment *= 100
         item = [args.backend, model_type, 'prefill', rate, prefill_target, prefill_attainment,
                 TP_Prefill, PP_prefill, TP_Decode, PP_decode]
         output_results.append(item)
 
         decode_target = args.decode_target * scale
-        decode_attainment = (per_request_latency_df['tpot'] <= decode_target).sum() / N
+        decode_attainment = (per_request_latency_df['tpot'] <= decode_target).sum() / len(requests)
         decode_attainment *= 100
         item = [args.backend, model_type, 'decode', rate, decode_target, decode_attainment,
                 TP_Prefill, PP_prefill, TP_Decode, PP_decode]
@@ -251,7 +251,7 @@ def main(args, outputs=None):
         both_attainment = (
                               (per_request_latency_df['first_token_latency'] <= prefill_target) &
                               (per_request_latency_df['tpot'] <= decode_target)
-                          ).sum() / N
+                          ).sum() / len(requests)
         both_attainment *= 100
         item = [args.backend, model_type, 'both', rate, (prefill_target, decode_target), both_attainment,
                 TP_Prefill, PP_prefill, TP_Decode, PP_decode]
