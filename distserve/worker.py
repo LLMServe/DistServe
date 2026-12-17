@@ -1,7 +1,6 @@
 """
 Adapted from https://github.com/vllm/worker/worker.py
 """
-import copy
 import time
 from typing import List, Tuple, Optional
 import socket
@@ -12,9 +11,9 @@ import torch.distributed
 
 from distserve.config import ModelConfig, CacheConfig, ParallelConfig
 from distserve.request import Request, BatchedRequests
-from distserve.utils import set_random_seed, cudaMemoryIpcHandle, Stage
+from distserve.utils import cudaMemoryIpcHandle, Stage
 from distserve.models import get_model_op
-from distserve.utils import get_gpu_memory, set_random_seed, GB, MB
+from distserve.utils import set_random_seed
 from distserve.logger import init_logger
 from distserve.downloader import download_and_convert_weights
 
@@ -46,6 +45,13 @@ def call_swapping_op(
         v_swap,
     )
 
+
+def kv_budget(initial, free, estimate, utilization, block_bytes):
+    # Leave space for the native attention/FFN workspace and Ray on shared RAM.
+    # 35% (at most 4 GiB) is a reserve floor, not an additional deduction.
+    reserve = max(initial * (1 - utilization), min(initial * 0.35, 4 * 1024**3))
+    budget = min(initial - estimate, free) - reserve
+    return max(0, int(budget // block_bytes)), int(reserve)
 
 @ray.remote(num_cpus=0, num_gpus=1)
 class ParaWorker:
@@ -99,9 +105,8 @@ class ParaWorker:
         # Statistics
         self.execution_time = 0.0
         self.blocked_swapping_time = 0.0
-        # Intermediate results buffer for pipeline_parallel
-        self.intermed_input = None
-        self.intermed_output = None
+        self._next_memory_log = 0.0
+        self._peak_batch_tokens = 0
         # Init Resource Profiling
         self.init_resources = self.resource_inspect()
 
@@ -116,16 +121,12 @@ class ParaWorker:
     # 检视当前worker的资源情况，方便后续init_kvcache
     def resource_inspect(self):
         node_id = ray.get_runtime_context().get_node_id()
-        # GPU Overall Inspect
-        import pycuda.driver as cuda
-        cuda.init()
-        device = cuda.Device(0)
-        device_name = device.name()
-        context = device.make_context()
-        total_memory = device.total_memory() / (1024 ** 2)
-        free_memory = cuda.mem_get_info()[0] / (1024 ** 2)
+        # Sample both sides of model loading in the same CUDA context.
+        device_name = torch.cuda.get_device_name(self.device)
+        free_bytes, total_bytes = torch.cuda.mem_get_info(self.device)
+        total_memory = total_bytes / (1024 ** 2)
+        free_memory = free_bytes / (1024 ** 2)
         used_memory = total_memory - free_memory
-        context.pop()
         return {
             "GPU_Name": device_name,
             "Total_VRAM": total_memory,
@@ -206,49 +207,45 @@ class ParaWorker:
         block_size: int,
         gpu_memory_utilization: float,
         cpu_swap_space: int,
-    ) -> Tuple[int, int]:
-        # Profile the memory usage of the model and get the maximum number of
-        # GPU and CPU blocks that can be allocated with the remaining free memory.
-
-        # Profile memory usage with max_batch_size requests and the total
-        # number of tokens equal to max_tokens_per_batch.
-        total_gpu_memory = get_gpu_memory()
-        available_gpu_memory = self.init_resources['Free_VRAM'] * (1024 ** 2)
-        peak_runtime_memory = (
-            total_gpu_memory * 0.01
-            + self.model_config.get_model_size_in_bytes(
-                parallel_config=self.parallel_config
-            )
-        )
-        logger.info(f"runtime peak memory: {peak_runtime_memory / GB:.3f} GB")
-        logger.info(f"total GPU memory: {total_gpu_memory / GB:.3f} GB")
-        block_size_in_bytes = self._get_block_size_in_bytes(
-            block_size, self.model_config, self.parallel_config
-        )
-        logger.info(
-            f"kv cache size for one token: {block_size_in_bytes / block_size / MB:.5f} MB"
-        )
-        num_gpu_blocks = int(
-            (available_gpu_memory * gpu_memory_utilization - peak_runtime_memory)
-            // block_size_in_bytes
-        )
-        num_cpu_blocks = int(cpu_swap_space // block_size_in_bytes)
-        num_gpu_blocks = max(num_gpu_blocks, 0)
-        logger.info(f"num_gpu_blocks: {num_gpu_blocks}")
-        num_cpu_blocks = max(num_cpu_blocks, 0)
-        logger.info(f"num_cpu_blocks: {num_cpu_blocks}")
-
-        # Reset the seed to ensure that the random state is not affected by
-        # the model initialization and profiling.
+    ) -> dict:
+        # The model estimate excludes CUDA contexts, native weights and Ray buffers.
+        # Account for the observed drop as well, without subtracting weights twice.
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        initial = int(self.init_resources["Free_VRAM"] * (1024 ** 2))
+        free, _ = torch.cuda.mem_get_info(self.device)
+        estimate = self.model_config.get_model_size_in_bytes(self.parallel_config)
+        block_bytes = self._get_block_size_in_bytes(block_size, self.model_config, self.parallel_config)
+        blocks, reserve = kv_budget(initial, free, estimate, gpu_memory_utilization, block_bytes)
         set_random_seed(self.model_config.seed)
-        # return num_gpu_blocks, num_cpu_blocks
         return {
-            'node_id': ray.get_runtime_context().get_node_id(),
-            'num_gpu_blocks': num_gpu_blocks,
-            'num_cpu_blocks': 1,
-            'available_vram': available_gpu_memory,
-            'peak_vram': peak_runtime_memory
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "num_gpu_blocks": blocks,
+            "num_cpu_blocks": 1,
+            "available_vram": initial,
+            "free_after_load": free,
+            "reserve": reserve,
+            "model_vram": estimate,
+            "kvcache_vram": blocks * block_bytes,
+            "num_layers": self.model_config.get_num_layers(self.parallel_config),
         }
+
+    def _log_memory(self, tokens):
+        self._peak_batch_tokens = max(tokens, self._peak_batch_tokens)
+        now = time.monotonic()
+        if now < self._next_memory_log:
+            return
+        self._next_memory_log = now + 30
+        free, _ = torch.cuda.mem_get_info(self.device)
+        with open("/proc/self/status") as status:
+            rss_kib = next(int(line.split()[1]) for line in status if line.startswith("VmRSS:"))
+        logger.info(
+            f"Worker memory pp={self.parallel_config.pipeline_parallel_rank} "
+            f"free={free / 2**20:.0f} MiB "
+            f"torch_allocated={torch.cuda.memory_allocated(self.device) / 2**20:.0f} MiB "
+            f"torch_reserved={torch.cuda.memory_reserved(self.device) / 2**20:.0f} MiB "
+            f"rss={rss_kib / 1024:.0f} MiB peak_batch_tokens={self._peak_batch_tokens}"
+        )
 
     def step(
         self,
@@ -257,7 +254,7 @@ class ParaWorker:
         first_token_indexes,
         block_table,
         intermed = None,
-    ) -> List[int]:
+    ) -> Tuple[List[int], Optional[torch.Tensor]]:
         """Run one step of inference on the batch of requests."""
 
         start = time.time()
@@ -271,22 +268,16 @@ class ParaWorker:
                 self.swap_event_table.pop(request_id, None)
         self.blocked_swapping_time += time.time() - start
 
-        intermed_shape = (
-            sum([len(req) for req in input_tokens_batched]),
-            self.model_config.get_hidden_size()
+        # Ray carries host tensors only. Keep the CUDA inputs local to this call.
+        tokens = sum(map(len, input_tokens_batched))
+        dtype = self.model_config.get_torch_dtype()
+        if self.parallel_config.is_first_stage() or not tokens:
+            intermed_input = torch.empty(0, dtype=dtype, device=self.device)
+        else:
+            intermed_input = intermed[1].to(self.device)
+        intermed_output = torch.empty(
+            (tokens, self.model_config.get_hidden_size()), dtype=dtype, device=self.device
         )
-        self.intermed_input = torch.empty(
-            0, dtype=self.model_config.get_torch_dtype(), device="cuda"
-        )
-        self.intermed_output = torch.empty(
-            intermed_shape, dtype=self.model_config.get_torch_dtype(), device="cuda"
-        )
-        if not self.parallel_config.is_first_stage() and len(input_tokens_batched) > 0:
-            _, inter_in = intermed
-            self.intermed_input = inter_in
-
-        start = time.time()
-        # print(f"Worker {self.stage}.#{self.worker_id} Step begin")
         # run forward
         generated_tokens_ids = self.model.forward(
             input_tokens_batched,
@@ -294,13 +285,17 @@ class ParaWorker:
             self.k_cache,
             self.v_cache,
             block_table,
-            self.intermed_input,
-            self.intermed_output,
+            intermed_input,
+            intermed_output,
         )
         self.execution_time += time.time() - start
         # print(f"Worker {self.stage}.#{self.worker_id} Step end")
 
-        return generated_tokens_ids, self.intermed_output.clone()
+        # The driver consumes only token IDs. Never serialize the last stage's scratch.
+        outgoing = None if self.parallel_config.is_last_stage() else intermed_output.cpu()
+        del intermed_input, intermed_output
+        self._log_memory(tokens)
+        return generated_tokens_ids, outgoing
     
     def send_kvcache(
         self,
@@ -308,13 +303,16 @@ class ParaWorker:
         layer_bound: Tuple[int, int],
         head_bound: Tuple[int, int]
     ):
-        kcache_to_migrate = []
-        vcache_to_migrate = []
-        for idx in source_block_indexes:
-            kcache_to_migrate.append(self.k_cache[idx, layer_bound[0]:layer_bound[1], head_bound[0]:head_bound[1], :, :].clone())
-            vcache_to_migrate.append(self.v_cache[idx, layer_bound[0]:layer_bound[1], head_bound[0]:head_bound[1], :, :].clone())
-        # return copy.deepcopy(kcache_to_migrate), copy.deepcopy(vcache_to_migrate)
-        return kcache_to_migrate, vcache_to_migrate
+        # A single CPU storage per chunk keeps Ray from reconstructing a list
+        # of CUDA tensors on the destination before receive_kvcache can run.
+        layers, heads = slice(*layer_bound), slice(*head_bound)
+        shape = self.k_cache[0, layers, heads].shape
+        packed = torch.empty((2, len(source_block_indexes), *shape),
+                             device="cpu", dtype=self.k_cache.dtype)
+        for i, block in enumerate(source_block_indexes):
+            packed[0, i].copy_(self.k_cache[block, layers, heads])
+            packed[1, i].copy_(self.v_cache[block, layers, heads])
+        return packed
 
     def receive_kvcache(
         self,
@@ -323,13 +321,12 @@ class ParaWorker:
         head_bound: Tuple[int, int],
         remote_context_kvcache
     ):
-        k_cache, v_cache = remote_context_kvcache
-        # print(f"\033[1;35m remote_context_kvcache got: {k_cache[0].shape} \t\t decode k_cache: {self.k_cache.shape} \033[0m")
-        for i in range(len(k_cache)):
-            self.k_cache[target_block_indexes[i], layer_bound[0]:layer_bound[1], head_bound[0]: head_bound[1], :, :].copy_(k_cache[i])
-            self.v_cache[target_block_indexes[i], layer_bound[0]:layer_bound[1], head_bound[0]: head_bound[1], :, :].copy_(v_cache[i])
+        layers, heads = slice(*layer_bound), slice(*head_bound)
+        for i, block in enumerate(target_block_indexes):
+            self.k_cache[block, layers, heads].copy_(remote_context_kvcache[0, i])
+            self.v_cache[block, layers, heads].copy_(remote_context_kvcache[1, i])
         return True
-        
+
     def swap_blocks(
         self,
         request_ids: List[int],

@@ -183,6 +183,7 @@ class Request:
         self.request_id = request_id
         self.prompt = prompt
         self.prompt_token_ids = prompt_token_ids
+        self.original_input_len = len(prompt_token_ids)
         self.sampling_params = sampling_params
 
         # dynamic states
@@ -431,4 +432,3 @@ class MigratingRequest:
         self.req = req
         self.block_indexes = block_indexes
         self.context_parallel_config = context_parallel_config
-        

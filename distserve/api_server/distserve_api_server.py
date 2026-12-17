@@ -81,6 +81,19 @@ async def generate(request: Request) -> Response:
         request_id, prompt=prompt, sampling_params=sampling_params
     )
 
+    if stream == "tsc":
+        # Send each token immediately. Return diagnostic metadata after the last token.
+        async def timed_stream():
+            async for step in results_generator:
+                frame = {"timestamp": time.time(), "token": step.new_token}
+                yield (json.dumps(frame) + "\n").encode()
+            meta = {"request_id": request_id, "input_tokens": step.request.original_input_len}
+            events = engine.get_and_pop_request_lifetime_events(request_id)
+            meta["lifetime_events"] = json_encode_lifetime_events(events)
+            yield (json.dumps(meta) + "\n").encode()
+
+        return StreamingResponse(timed_stream(), media_type="application/x-ndjson")
+
     if stream:
         # Streaming case
         async def stream_results() -> AsyncGenerator[bytes, None]:
@@ -112,10 +125,20 @@ async def generate(request: Request) -> Response:
         text_output = prompt + ''.join([step_output[0].new_token for step_output in final_outputs])
         ret = {
             "text": text_output,
+            "request_id": request_id,
+            "input_tokens": step_output.request.original_input_len,
             "timestamps": [step_output[1] for step_output in final_outputs],
             "lifetime_events": json_encode_lifetime_events(request_events)
         }
         return JSONResponse(ret)
+
+
+@app.get("/experiment")
+async def experiment():
+    core = engine.engine
+    return {"backend": "distserve", "tsc_stream": True, "model": args.model.split("/")[-1],
+            "devices": core.context_devices + core.decoding_devices,
+            "dtype": core.model_config.dtype, "settings": vars(args)}
 
 
 @app.post("/summary")
@@ -173,4 +196,3 @@ if __name__ == "__main__":
             pass
     
     asyncio.run(main_coroutine())
-    

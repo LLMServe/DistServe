@@ -203,17 +203,22 @@ class SingleStageLLMEngine(ABC):
             # node_name = self.device_map[result['node_id']]
             gpu_block = result['num_gpu_blocks']
             available_vram = result['available_vram']
-            model_vram = result['peak_vram']
-            kvcache_vram = available_vram * self.cache_config.gpu_memory_utilization - model_vram
+            model_vram = result['model_vram']
+            kvcache_vram = result['kvcache_vram']
             gpu_blocks.append(gpu_block)
-            # outlogs += f"{node_name}: \n"
+            outlogs += f"Node {result['node_id']}: \n"
             outlogs += f"\t Block Available: {gpu_block} \n"
-            outlogs += f"\t VRAM Available: {((available_vram) / (1024**3)):.2f} GB \n"
+            outlogs += f"\t VRAM Available: {((available_vram) / (1024**3)):.2f} GiB \n"
             outlogs += f"\t VRAM Utilization Constraint: {self.cache_config.gpu_memory_utilization * 100}% \n"
-            outlogs += f"\t VRAM for Model: {((model_vram) / (1024**3)):.2f} GB \n"
-            outlogs += f"\t VRAM for KVCache: {((kvcache_vram) / (1024**3)):.2f} GB \n"
+            outlogs += f"\t Estimated model size: {((model_vram) / (1024**3)):.2f} GiB \n"
+            outlogs += f"\t Free after load: {result['free_after_load'] / 2**30:.2f} GiB \n"
+            outlogs += f"\t Runtime reserve: {result['reserve'] / 2**30:.2f} GiB \n"
+            outlogs += f"\t KV cache budget: {((kvcache_vram) / (1024**3)):.2f} GiB \n"
         print(outlogs)
         num_gpu_blocks = min(gpu_blocks)
+        if num_gpu_blocks < 1:
+            raise RuntimeError("No KV blocks fit after loading weights and reserving runtime memory. "
+                               "Check the per-worker memory report and layer distribution.")
         
         # if self.stage == Stage.PREFILL:
         #     # Do not set to 0 to avoid division by 0
@@ -598,6 +603,19 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                             self.migration_pairs.append((context_worker, decode_worker, context_layer_bound, decode_layer_bound, context_head_bound, decode_head_bound))
         print(f"\033[1;35m migration_pairs: {self.migration_pairs} \033[0m")
         
+    @staticmethod
+    async def _transfer_chunks(pairs, source, target):
+        # Keep only one wave in flight. For eight Llama-2 layers and block size
+        # 16, eight blocks contain 16 MiB of K/V, independent of prompt length.
+        chunk = 8
+        for start in range(0, len(source), chunk):
+            handles = []
+            for src, dst, src_layers, dst_layers, src_heads, dst_heads in pairs:
+                payload = src.send_kvcache.remote(source[start:start + chunk], src_layers, src_heads)
+                handles.append(dst.receive_kvcache.remote(
+                    target[start:start + chunk], dst_layers, dst_heads, payload))
+            await asyncio.gather(*handles)
+
     async def _migrate_blocks(
         self,
         migrating_req: MigratingRequest
@@ -636,13 +654,7 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
 
         # 仅支持流水线并行，不支持张良并行
         # 重叠分层间进行KVCache传输
-        handles = []
-        for context_worker, decode_worker, context_layer_bound, decode_layer_bound, context_head_bound, decode_head_bound in self.migration_pairs:
-            remote_context_kvcache = context_worker.send_kvcache.remote(migrating_req.block_indexes, context_layer_bound, context_head_bound)
-            handle = decode_worker.receive_kvcache.remote(target_block_indexes, decode_layer_bound, decode_head_bound, remote_context_kvcache)
-            handles.append(handle)
-        ray.get(handles)
-
+        await self._transfer_chunks(self.migration_pairs, migrating_req.block_indexes, target_block_indexes)
 
         self.engine_on_new_lifetime_event_callback(
             migrating_req.req.request_id,
