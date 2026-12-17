@@ -1,6 +1,8 @@
 """
 Adapted from https://github.com/vllm/worker/worker.py
 """
+import os
+from pathlib import Path
 import time
 from typing import List, Tuple, Optional
 import socket
@@ -16,6 +18,7 @@ from distserve.models import get_model_op
 from distserve.utils import set_random_seed
 from distserve.logger import init_logger
 from distserve.downloader import download_and_convert_weights
+from distserve.downloader.downloader import DISTSERVE_CACHE, repo_folder_name
 
 logger = init_logger(__name__)
 
@@ -44,6 +47,38 @@ def call_swapping_op(
         k_swap,
         v_swap,
     )
+
+
+def _memory_snapshot():
+    with open("/proc/meminfo") as info:
+        kib = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in info)
+               if k in ("MemAvailable", "MemFree", "Cached", "Shmem")}
+    return " ".join(f"{k}={v // 1024}MiB" for k, v in kib.items())
+
+
+def converted_weights(model):
+    return Path(DISTSERVE_CACHE) / repo_folder_name(repo_id=model)
+
+
+def release_weight_pages(directory, phase):
+    """Ask Linux to reclaim clean pages of this model's converted weights only."""
+    directory = Path(directory)
+    if not (directory / "done").is_file():
+        return
+    before = _memory_snapshot()
+    advised = 0
+    try:
+        for weight in directory.glob("*.pt"):
+            if weight.is_symlink() or not weight.is_file():
+                continue
+            with weight.open("rb") as handle:
+                os.posix_fadvise(handle.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            advised += 1
+    except OSError as exc:
+        # Some storage drivers reject fadvise. The weight data remains usable.
+        logger.warning(f"Weight page cache advice failed in {directory}: {exc}")
+    logger.info(f"Weight page cache {phase} files_advised={advised} before [{before}] "
+                f"after [{_memory_snapshot()}]")
 
 
 def kv_budget(initial, free, estimate, utilization, block_bytes):
@@ -108,6 +143,13 @@ class ParaWorker:
         self._next_memory_log = 0.0
         self._peak_batch_tokens = 0
         # Init Resource Profiling
+        self.release_pages = (
+            self.cache_config.release_weight_pages and not self.model_config.use_dummy_weights
+            and any(tag in torch.cuda.get_device_name(self.device).lower()
+                    for tag in ("orin", "tegra", "xavier", "jetson"))
+        )
+        if self.release_pages:
+            release_weight_pages(converted_weights(self.model_config.model), "before load")
         self.init_resources = self.resource_inspect()
 
     def ready(self):
@@ -151,6 +193,8 @@ class ParaWorker:
             path = download_and_convert_weights(self.model_config)
             self.model.load_weight(path)
         torch.cuda.synchronize()
+        if self.release_pages:
+            release_weight_pages(path, "after load")
         logger.info(f"(worker {self.stage}.#{self.worker_id}) model {self.model_config.model} loaded")
 
     def init_kvcache_and_swap(self, num_gpu_blocks, num_cpu_blocks):
@@ -244,7 +288,8 @@ class ParaWorker:
             f"free={free / 2**20:.0f} MiB "
             f"torch_allocated={torch.cuda.memory_allocated(self.device) / 2**20:.0f} MiB "
             f"torch_reserved={torch.cuda.memory_reserved(self.device) / 2**20:.0f} MiB "
-            f"rss={rss_kib / 1024:.0f} MiB peak_batch_tokens={self._peak_batch_tokens}"
+            f"rss={rss_kib / 1024:.0f} MiB peak_batch_tokens={self._peak_batch_tokens} "
+            f"{_memory_snapshot()}"
         )
 
     def step(

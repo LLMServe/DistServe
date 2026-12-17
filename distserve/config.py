@@ -1,3 +1,4 @@
+import os
 from typing import Optional, List
 
 import torch
@@ -27,6 +28,8 @@ class CacheConfig:
         self.max_num_blocks_per_req = max_num_blocks_per_req
         self.gpu_memory_utilization = gpu_memory_utilization
         self.cpu_swap_space = cpu_swap_space * GB
+        # Carry the driver's setting with the config (Ray workers have their own env).
+        self.release_weight_pages = os.environ.get("JETSON_WEIGHT_CACHE", "drop") == "drop"
 
 
 class ParallelConfig:
